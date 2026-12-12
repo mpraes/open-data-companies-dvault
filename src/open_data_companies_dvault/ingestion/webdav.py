@@ -1,4 +1,5 @@
 import base64
+import http.client
 import shutil
 import time
 import urllib.error
@@ -25,9 +26,40 @@ _RETRYABLE = {429, 500, 502, 503, 504}
 _SLEEPS = (1, 2)
 
 
+class _TruncatedBody(Exception):
+    """Fewer bytes were read than Content-Length advertises."""
+
+
+class _ByteCountingReader:
+    def __init__(self, response: object) -> None:
+        self._response = response
+        self.bytes_read = 0
+
+    def read(self, amt: int = -1) -> bytes:
+        chunk = self._response.read(amt)
+        self.bytes_read += len(chunk)
+        return chunk
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._response, name)
+
+
 def _authorization() -> str:
     token = base64.b64encode(f"{SHARE_TOKEN}:".encode("ascii")).decode("ascii")
     return f"Basic {token}"
+
+
+def _content_length(response: object) -> int | None:
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return None
+    raw = headers.get("Content-Length")
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
 
 
 def parse_zip_names(payload: bytes) -> list[str]:
@@ -64,7 +96,12 @@ class WebDavSource:
         request = self._request(f"{quote(month)}/", "PROPFIND")
         request.add_header("Depth", "1")
         payload = self._read(request)
-        names = parse_zip_names(payload)
+        try:
+            names = parse_zip_names(payload)
+        except ET.ParseError as exc:
+            raise DownloadFailed(
+                f"PROPFIND listing for {month} is not valid XML: {exc}"
+            ) from exc
         self._cache[month] = names
         return list(names)
 
@@ -99,23 +136,47 @@ class WebDavSource:
         for attempt in range(3):
             try:
                 with self._opener.open(request, timeout=60) as response:
-                    consume(response)
+                    reader = _ByteCountingReader(response)
+                    consume(reader)
+                    expected = _content_length(response)
+                    if expected is not None and reader.bytes_read != expected:
+                        raise _TruncatedBody(
+                            f"read {reader.bytes_read} bytes, "
+                            f"Content-Length was {expected}"
+                        )
                 return
             except urllib.error.HTTPError as exc:
                 exc.close()
                 if exc.code in (401, 403):
-                    raise AccessDenied(f"access denied for {request.full_url}") from exc
+                    raise AccessDenied(
+                        f"access denied (HTTP {exc.code}) for {request.full_url}"
+                    ) from exc
                 if exc.code == 404:
                     if request.get_method() == "PROPFIND":
-                        raise MonthNotFound(f"month not found at {request.full_url}") from exc
-                    raise DownloadFailed(f"download failed for {request.full_url}") from exc
+                        raise MonthNotFound(
+                            f"month not found (HTTP 404) at {request.full_url}"
+                        ) from exc
+                    raise DownloadFailed(
+                        f"download failed (HTTP 404) for {request.full_url}"
+                    ) from exc
                 last_error = exc
                 if exc.code not in _RETRYABLE or attempt == 2:
-                    raise DownloadFailed(f"request failed for {request.full_url}") from exc
+                    raise DownloadFailed(
+                        f"request failed (HTTP {exc.code}) for {request.full_url}"
+                    ) from exc
                 self._sleep(_SLEEPS[attempt])
-            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+            except (
+                urllib.error.URLError,
+                TimeoutError,
+                ConnectionError,
+                OSError,
+                http.client.IncompleteRead,
+                _TruncatedBody,
+            ) as exc:
                 last_error = exc
                 if attempt == 2:
-                    raise DownloadFailed(f"request failed for {request.full_url}") from exc
+                    raise DownloadFailed(
+                        f"request failed for {request.full_url}: {exc}"
+                    ) from exc
                 self._sleep(_SLEEPS[attempt])
         raise DownloadFailed(f"request failed for {request.full_url}") from last_error

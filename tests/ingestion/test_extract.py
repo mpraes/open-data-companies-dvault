@@ -39,7 +39,7 @@ def test_zero_members_are_rejected(tmp_path: Path):
     write_zip(archive, [])
     dest = tmp_path / "cnaes.csv.partial"
 
-    with pytest.raises(ZipRejected):
+    with pytest.raises(ZipRejected, match="no file members"):
         extract_member(archive, dest)
 
     assert not dest.exists()
@@ -50,7 +50,7 @@ def test_two_members_are_rejected(tmp_path: Path):
     write_zip(archive, [("a.csv", b"a"), ("b.csv", b"b")])
     dest = tmp_path / "cnaes.csv.partial"
 
-    with pytest.raises(ZipRejected):
+    with pytest.raises(ZipRejected, match="2 file members"):
         extract_member(archive, dest)
 
     assert not dest.exists()
@@ -61,7 +61,7 @@ def test_zero_byte_member_is_rejected(tmp_path: Path):
     write_zip(archive, [(MEMBER, b"")])
     dest = tmp_path / "cnaes.csv.partial"
 
-    with pytest.raises(ZipRejected):
+    with pytest.raises(ZipRejected, match="empty \\(0 bytes\\)"):
         extract_member(archive, dest)
 
     assert not dest.exists()
@@ -72,7 +72,21 @@ def test_unreadable_zip_is_rejected(tmp_path: Path):
     archive.write_bytes(b"not a zip")
     dest = tmp_path / "cnaes.csv.partial"
 
-    with pytest.raises(ZipRejected):
+    with pytest.raises(ZipRejected, match="unreadable or corrupt"):
+        extract_member(archive, dest)
+
+    assert not dest.exists()
+
+
+def test_corrupt_member_crc_raises_zip_rejected_without_partial_dest(tmp_path: Path):
+    archive = tmp_path / "Cnaes.zip"
+    write_zip(archive, [(MEMBER, PAYLOAD)])
+    data = bytearray(archive.read_bytes())
+    data[min(50, len(data) - 1)] ^= 0xFF
+    archive.write_bytes(data)
+    dest = tmp_path / "cnaes.csv.partial"
+
+    with pytest.raises(ZipRejected, match="failed to read zip member|unreadable or corrupt"):
         extract_member(archive, dest)
 
     assert not dest.exists()
