@@ -11,3 +11,8 @@ wheels/
 
 storage/landing/**/*.csv
 storage/landing/**/*.partial
+
+.cursor/
+
+.superpowers/
+.pytest_cache/
